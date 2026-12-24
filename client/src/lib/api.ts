@@ -92,6 +92,9 @@ export function getToken() {
   return localStorage.getItem('ltg_token');
 }
 
+/** True only when the server answered 404, not when a request failed or was blocked. */
+export const isNotFound = (err: unknown) => (err as { status?: number } | null)?.status === 404;
+
 export async function api<T>(path: string, options: RequestInit = {}): Promise<T> {
   const headers: Record<string, string> = {
     ...(options.headers as Record<string, string> | undefined),
@@ -102,6 +105,9 @@ export async function api<T>(path: string, options: RequestInit = {}): Promise<T
 
   const res = await fetch(`/api${path}`, { ...options, headers });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error((data as { error?: string }).error || `Request failed (${res.status})`);
+  if (!res.ok) {
+    const message = (data as { error?: string }).error || `Request failed (${res.status})`;
+    throw Object.assign(new Error(message), { status: res.status });
+  }
   return data as T;
 }

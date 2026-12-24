@@ -1,12 +1,14 @@
 import { useEffect, useState } from 'react';
 import { useParams, Link } from 'react-router-dom';
-import { api, GuideDetail } from '../lib/api';
+import { api, isNotFound, GuideDetail } from '../lib/api';
+import { initialData } from '../lib/initialData';
 import { Stars, VerifiedBadge, FeaturedBadge, SocialShare } from '../components/Shared';
 
 export default function GuideProfile() {
   const { slug } = useParams();
-  const [guide, setGuide] = useState<GuideDetail | null>(null);
+  const [guide, setGuide] = useState<GuideDetail | null>(() => initialData<GuideDetail>('guide', slug));
   const [notFound, setNotFound] = useState(false);
+  const [loadFailed, setLoadFailed] = useState(false);
 
   // enquiry form
   const [enq, setEnq] = useState({ name: '', email: '', travelDate: '', groupSize: '2', message: '' });
@@ -18,15 +20,30 @@ export default function GuideProfile() {
   const [revDone, setRevDone] = useState(false);
 
   function load() {
-    api<GuideDetail>(`/guides/${slug}`).then(setGuide).catch(() => setNotFound(true));
+    setLoadFailed(false);
+    api<GuideDetail>(`/guides/${slug}`)
+      .then(setGuide)
+      .catch((err) => (isNotFound(err) ? setNotFound(true) : setLoadFailed(true)));
   }
-  useEffect(load, [slug]);
+  useEffect(() => {
+    const embedded = initialData<GuideDetail>('guide', slug);
+    setNotFound(false);
+    setGuide(embedded);
+    if (!embedded) load();
+  }, [slug]);
 
   if (notFound)
     return (
       <div className="mx-auto max-w-3xl px-4 py-24 text-center">
         <h1 className="font-display text-3xl font-bold">Guide not found</h1>
         <Link to="/guides" className="btn-primary mt-6">Browse all guides</Link>
+      </div>
+    );
+  if (!guide && loadFailed)
+    return (
+      <div className="mx-auto max-w-3xl px-4 py-24 text-center">
+        <p className="text-ink/60">We could not load this guide. Please check your connection.</p>
+        <button onClick={load} className="btn-primary mt-6">Try again</button>
       </div>
     );
   if (!guide) return <p className="py-24 text-center text-ink/50">Loading…</p>;

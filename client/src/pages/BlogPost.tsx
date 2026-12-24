@@ -1,16 +1,27 @@
 import { useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { marked } from 'marked';
-import { api, BlogPost as Post } from '../lib/api';
+import { api, isNotFound, BlogPost as Post } from '../lib/api';
+import { initialData } from '../lib/initialData';
 import { SocialShare } from '../components/Shared';
 
 export default function BlogPost() {
   const { slug } = useParams();
-  const [post, setPost] = useState<Post | null>(null);
+  const [post, setPost] = useState<Post | null>(() => initialData<Post>('post', slug));
   const [notFound, setNotFound] = useState(false);
+  const [loadFailed, setLoadFailed] = useState(false);
 
+  function load() {
+    setLoadFailed(false);
+    api<Post>(`/blog/${slug}`)
+      .then(setPost)
+      .catch((err) => (isNotFound(err) ? setNotFound(true) : setLoadFailed(true)));
+  }
   useEffect(() => {
-    api<Post>(`/blog/${slug}`).then(setPost).catch(() => setNotFound(true));
+    const embedded = initialData<Post>('post', slug);
+    setNotFound(false);
+    setPost(embedded);
+    if (!embedded) load();
   }, [slug]);
 
   if (notFound)
@@ -18,6 +29,13 @@ export default function BlogPost() {
       <div className="mx-auto max-w-3xl px-4 py-24 text-center">
         <h1 className="font-display text-3xl font-bold">Post not found</h1>
         <Link to="/blog" className="btn-primary mt-6">Back to the blog</Link>
+      </div>
+    );
+  if (!post && loadFailed)
+    return (
+      <div className="mx-auto max-w-3xl px-4 py-24 text-center">
+        <p className="text-ink/60">We could not load this article. Please check your connection.</p>
+        <button onClick={load} className="btn-primary mt-6">Try again</button>
       </div>
     );
   if (!post) return <p className="py-24 text-center text-ink/50">Loading…</p>;

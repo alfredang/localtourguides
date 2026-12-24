@@ -1,12 +1,18 @@
 import fs from 'fs';
 import path from 'path';
 import { q, get1 } from './db.js';
+import { publicGuide, publicItinerary, publicReview, publicPost } from './serialize.js';
 
 // Server-side SEO for the SPA. The client is a bare <div id="root"> shell, so
 // Googlebot saw an identical 1 KB page with the homepage title on every guide
 // URL and reported them as "Soft 404". Here each indexable route gets its own
-// title/description/canonical plus a plain-text summary inside #root (React's
+// title/description/canonical plus its full content inside #root (React's
 // createRoot replaces it on mount), and unknown slugs return a real 404.
+//
+// Guide and blog pages also embed their API payload as #ltg-data, which the
+// client renders from directly. Googlebot does not reliably complete /api calls,
+// and a missed one used to turn the page into "Guide not found" with a 200.
+// Anything that rewrites /api responses must be applied to the embedded data too.
 
 const SITE = (process.env.PUBLIC_SITE_URL || 'https://localtourguides.tertiaryinfotech.com').replace(/\/$/, '');
 const BRAND = 'LocalTourGuides';
@@ -60,13 +66,64 @@ const STATIC_META = {
 const titleCase = (slug) =>
   String(slug).split('-').filter(Boolean).map((w) => w[0].toUpperCase() + w.slice(1)).join(' ');
 
+// Keep in step with client/src/data/destinations.ts. Any other slug is a 404,
+// because the client shows "Destination not found" for it.
+const DESTINATIONS = {
+  singapore: 'Hawker culture, heritage shophouses and secret island escapes in the Lion City.',
+  malaysia: 'Street food capitals, colonial quarters and rainforest highlands next door.',
+  china: 'Imperial palaces, hidden hutongs and wild sections of the Great Wall.',
+  japan: 'Temple mornings, izakaya nights and seasons that transform every street.',
+  'south-korea': 'Palace hanbok walks, night markets and coastal temple sunrises.',
+};
+
 function destinationMeta(slug) {
+  if (!Object.hasOwn(DESTINATIONS, slug)) return null;
   const name = titleCase(slug);
   return {
     title: `Local Tour Guides in ${name} | ${BRAND}`,
     description: `Book a verified local tour guide in ${name} for a private, personalised tour.`,
-    body: `<h1>Local tour guides in ${esc(name)}</h1>`,
+    body: `<h1>Local tour guides in ${esc(name)}</h1><p>${esc(DESTINATIONS[slug])}</p>`,
   };
+}
+
+// The small Markdown subset the blog uses. Input is escaped before any markup is added.
+const mdInline = (s) =>
+  esc(s)
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+|\/[^\s)]*)\)/g, '<a href="$2">$1</a>')
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/\*([^*]+)\*/g, '<em>$1</em>');
+
+function mdToHtml(md) {
+  const out = [];
+  let list = null;
+  const closeList = () => {
+    if (list) out.push(`</${list}>`);
+    list = null;
+  };
+  for (const raw of String(md ?? '').split(/\r?\n/)) {
+    const line = raw.trim();
+    const heading = line.match(/^(#{1,6})\s+(.*)$/);
+    const item = line.match(/^(?:([-*])|\d+\.)\s+(.*)$/);
+    if (item) {
+      const tag = item[1] ? 'ul' : 'ol';
+      if (list !== tag) {
+        closeList();
+        out.push(`<${tag}>`);
+        list = tag;
+      }
+      out.push(`<li>${mdInline(item[2])}</li>`);
+      continue;
+    }
+    closeList();
+    if (heading) {
+      const level = Math.max(2, heading[1].length);
+      out.push(`<h${level}>${mdInline(heading[2])}</h${level}>`);
+    } else if (line) {
+      out.push(`<p>${mdInline(line)}</p>`);
+    }
+  }
+  closeList();
+  return out.join('');
 }
 
 // Auth/app screens and unknown paths: still served as the SPA shell (so new
@@ -76,30 +133,51 @@ const NOINDEX = (title) => ({ title: title ? `${title} | ${BRAND}` : BRAND, desc
 const APP_PAGES = { '/login': 'Log in', '/signup': 'Sign up', '/dashboard': 'Dashboard', '/admin': 'Admin' };
 
 async function guideMeta(slug) {
-  const g = await get1('SELECT * FROM guides WHERE slug = $1', [slug]);
-  if (!g) return null;
-  const it = await get1('SELECT title, summary FROM itineraries WHERE guide_id = $1', [g.id]);
+  const row = await get1('SELECT * FROM guides WHERE slug = $1', [slug]);
+  if (!row) return null;
+  const itinerary = await get1('SELECT * FROM itineraries WHERE guide_id = $1', [row.id]);
+  const reviews = await q('SELECT * FROM reviews WHERE guide_id = $1 ORDER BY created_at DESC', [row.id]);
+  // Same shape as GET /api/guides/:slug.
+  const g = { ...publicGuide(row), itinerary: publicItinerary(itinerary), reviews: reviews.map(publicReview) };
+  const it = g.itinerary;
   const place = [g.city, g.country].filter(Boolean).join(', ');
+  const itineraryHtml = it
+    ? `<h2>Itinerary: ${esc(it.title)}</h2><p>${esc(it.summary)}</p><p>${esc(it.duration)}</p>` +
+      `<ul>${it.highlights.map((h) => `<li>${esc(h)}</li>`).join('')}</ul>` +
+      it.stops.map((s) => `<h3>${esc(s.time)} ${esc(s.place)}</h3><p>${esc(s.description)}</p>`).join('')
+    : '';
+  const reviewsHtml = g.reviews.length
+    ? `<h2>Reviews</h2>${g.reviews.map((r) => `<p>${esc(r.author)}: ${esc(r.text)}</p>`).join('')}`
+    : '';
   return {
     title: `${g.name} — Local Tour Guide in ${place} | ${BRAND}`,
     description: clip(g.tagline ? `${g.tagline}. ${g.bio}` : g.bio),
-    body: `<h1>${esc(g.name)}</h1><p>${esc(g.tagline)}</p><p>Local tour guide in ${esc(place)}.</p><p>${esc(g.bio)}</p>${
-      it ? `<h2>${esc(it.title)}</h2><p>${esc(it.summary)}</p>` : ''
-    }`,
+    body:
+      `<h1>${esc(g.name)}</h1><p>${esc(g.tagline)}</p><p>Local tour guide in ${esc(place)}. ` +
+      `Languages: ${esc(g.languages.join(', '))}. ${esc(g.yearsExperience)} years guiding.</p>` +
+      `<p>${esc(g.bio)}</p>${itineraryHtml}${reviewsHtml}`,
+    embed: { kind: 'guide', slug: g.slug, data: g },
   };
 }
 
 async function postMeta(slug) {
-  const p = await get1('SELECT title, excerpt FROM blog_posts WHERE slug = $1', [slug]);
-  if (!p) return null;
+  const row = await get1('SELECT * FROM blog_posts WHERE slug = $1', [slug]);
+  if (!row) return null;
+  // Same shape as GET /api/blog/:slug.
+  const p = publicPost(row, { withContent: true });
   return {
     title: `${p.title} | ${BRAND}`,
     description: clip(p.excerpt),
-    body: `<h1>${esc(p.title)}</h1><p>${esc(p.excerpt)}</p>`,
+    body: `<article><h1>${esc(p.title)}</h1><p>By ${esc(p.author)}</p>${mdToHtml(p.content)}</article>`,
+    embed: { kind: 'post', slug: p.slug, data: p },
   };
 }
 
 const NOT_FOUND = { title: `Page not found | ${BRAND}`, description: '', body: '<h1>Page not found</h1>', noindex: true };
+
+// "<" is escaped so content can never close the script element.
+const embedTag = (embed) =>
+  embed ? `\n    <script type="application/json" id="ltg-data">${JSON.stringify(embed).replace(/</g, '\\u003c')}</script>` : '';
 
 function render(shell, urlPath, meta) {
   if (!meta) return shell;
@@ -113,8 +191,9 @@ function render(shell, urlPath, meta) {
   ].filter(Boolean).join('\n    ');
   return shell
     .replace(/<meta\s+name="description"[\s\S]*?\/>\s*/, '')
-    .replace(/<title>[\s\S]*?<\/title>/, head)
-    .replace('<div id="root"></div>', `<div id="root">${meta.body || ''}</div>`);
+    // Function replacers: content such as "S$78" must not be read as a $ pattern.
+    .replace(/<title>[\s\S]*?<\/title>/, () => head)
+    .replace('<div id="root"></div>', () => `<div id="root">${meta.body || ''}</div>${embedTag(meta.embed)}`);
 }
 
 export function mountSeo(app, dist) {
@@ -163,6 +242,10 @@ export function mountSeo(app, dist) {
         meta = STATIC_META[p];
       } else if (d) {
         meta = destinationMeta(d[1]);
+        if (!meta) {
+          meta = NOT_FOUND;
+          status = 404;
+        }
       } else if (APP_PAGES[p]) {
         meta = NOINDEX(APP_PAGES[p]);
       } else if (!m) {
